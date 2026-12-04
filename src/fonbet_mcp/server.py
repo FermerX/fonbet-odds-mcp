@@ -5,6 +5,7 @@ import os
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal, cast
 
+import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import TransportSecuritySettings
 from pydantic import Field
@@ -15,6 +16,7 @@ from fonbet_mcp.summary import find_match_candidates, summarize_match_line
 from fonbet_mcp.security import build_auth_kwargs
 
 from fonbet_mcp.config import load_settings
+from fonbet_mcp.network_diagnostics import configure_output, emit, error_fields, ms, observe_tool, tool_id
 from fonbet_mcp.fonbet import (
     FonbetClient,
     extract_day_specials,
@@ -41,6 +43,7 @@ def create_client() -> FonbetClient:
         current_line_path=settings.current_line_path,
         event_view_path=settings.event_view_path,
         policy=settings.request_policy,
+        network_diagnostics=settings.network_diagnostics,
     )
 
 
@@ -79,6 +82,12 @@ def _wrap_http_lifespan(app: Starlette) -> Starlette:
 
 
 class FonbetMCP(FastMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]):
+        if not settings.network_diagnostics:
+            return await super().call_tool(name, arguments)
+        with observe_tool():
+            return await super().call_tool(name, arguments)
+
     def streamable_http_app(self) -> Starlette:
         return _wrap_http_lifespan(super().streamable_http_app())
 
@@ -112,8 +121,21 @@ mcp = FonbetMCP(
 @mcp.tool()
 async def fonbet_search_events(query: str, limit: int = 20, lang: str = "ru") -> list[dict[str, Any]]:
     """Search Fonbet line events by team, league, or sport name."""
-    payload = await get_client().current_line(lang=lang)
-    return [event.__dict__ for event in search_events(payload, query=query, limit=limit)]
+    upstream = get_client()
+    try:
+        payload = await upstream.current_line(lang=lang)
+    except httpx.HTTPError as error:
+        # Some HTTPX errors contain an empty message. Others embed the full URL.
+        fields = error_fields(error)
+        status = f", HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else ""
+        raise RuntimeError(f"Fonbet line: {fields['exception_type']}{status}. {fields['description']}") from None
+    loop = asyncio.get_running_loop()
+    started = loop.time() if upstream.network_diagnostics else None
+    try:
+        return [event.__dict__ for event in search_events(payload, query=query, limit=limit)]
+    finally:
+        if started is not None:
+            emit("fonbet_tool_processing", tool_id=tool_id.get(), elapsed_ms=ms(loop.time() - started))
 
 
 @mcp.tool()
@@ -292,6 +314,8 @@ async def fonbet_find_candidates(
 
 
 def main() -> None:
+    if settings.network_diagnostics:
+        configure_output()
     transport = cast(
         Literal["stdio", "sse", "streamable-http"],
         os.getenv("MCP_TRANSPORT", "sse"),

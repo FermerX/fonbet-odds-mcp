@@ -14,6 +14,10 @@ from typing import Any
 
 import httpx
 
+from fonbet_mcp.network_diagnostics import (
+    AttemptTrace, NetworkOperation, emit, http_error_code, ms, observe_response, protect_native_logs,
+    tool_id, traced_request,
+)
 from fonbet_mcp.search_state import SearchStore
 
 
@@ -80,6 +84,12 @@ class Snapshot:
         return asyncio.get_running_loop().time() - self.effective_tick
 
 
+@dataclass(frozen=True)
+class InFlight:
+    task: asyncio.Task[Snapshot]
+    diagnostic_id: str | None
+
+
 class FonbetCooldownError(RuntimeError):
     """The upstream asked for a pause longer than a single retry can wait."""
 
@@ -103,6 +113,7 @@ class FonbetClient:
         *,
         policy: RequestPolicy | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        network_diagnostics: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.scope_market = scope_market
@@ -110,6 +121,9 @@ class FonbetClient:
         self.current_line_path = current_line_path
         self.event_view_path = event_view_path
         self.policy = policy or RequestPolicy()
+        self.network_diagnostics = network_diagnostics
+        if network_diagnostics:
+            protect_native_logs()
         self._http = httpx.AsyncClient(
             timeout=timeout,
             headers={"user-agent": "Mozilla/5.0", "referer": "https://fon.bet/"},
@@ -118,10 +132,11 @@ class FonbetClient:
                 max_keepalive_connections=self.policy.max_concurrency,
             ),
             transport=transport,
+            event_hooks={"response": [observe_response]} if network_diagnostics else None,
         )
         self._line_cache: OrderedDict[str | tuple[int, str], Snapshot] = OrderedDict()
         self._event_cache: OrderedDict[str | tuple[int, str], Snapshot] = OrderedDict()
-        self._inflight: dict[tuple[str, str | tuple[int, str]], asyncio.Task[Snapshot]] = {}
+        self._inflight: dict[tuple[str, str | tuple[int, str]], InFlight] = {}
         self._slots = asyncio.Semaphore(self.policy.max_concurrency)
         self._rate_lock = asyncio.Lock()
         self._next_request = 0.0
@@ -141,7 +156,7 @@ class FonbetClient:
 
     async def aclose(self) -> None:
         await self.searches.aclose()
-        tasks = tuple(self._inflight.values())
+        tasks = tuple(request.task for request in self._inflight.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -194,29 +209,50 @@ class FonbetClient:
         if metrics is not None:
             metrics.cache_misses += 1
         request_key = (kind, key)
-        task = self._inflight.get(request_key)
-        if task is None:
-            if len(self._inflight) >= self.policy.max_inflight_requests:
-                raise FonbetRequestCapacityError("Fonbet request queue is full")
+        inflight = self._inflight.get(request_key)
+        if inflight is not None:
+            if metrics is not None:
+                metrics.coalesced_requests += 1
+            if inflight.diagnostic_id is None:
+                return await asyncio.shield(inflight.task)
+            loop = asyncio.get_running_loop()
+            waiting = loop.time()
+            outcome = "completed"
+            try:
+                return await asyncio.shield(inflight.task)
+            except BaseException as error:
+                outcome = "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
+                raise
+            finally:
+                emit("fonbet_http_join", operation_id=inflight.diagnostic_id, tool_id=tool_id.get(),
+                     kind=kind, wait_ms=ms(loop.time() - waiting), outcome=outcome)
 
-            async def fetch() -> Snapshot:
-                try:
-                    snapshot = await self._get(path, params)
-                    self.searches.note_source(kind, key, snapshot.received_tick)
-                    if size and snapshot.age() < ttl:
-                        cache[key] = snapshot
-                        if len(cache) > size:
-                            cache.popitem(last=False)
-                    return snapshot
-                finally:
-                    self._inflight.pop(request_key, None)
+        if len(self._inflight) >= self.policy.max_inflight_requests:
+            raise FonbetRequestCapacityError("Fonbet request queue is full")
+        operation = NetworkOperation(kind) if self.network_diagnostics else None
 
-            task = asyncio.create_task(fetch())
-            self._inflight[request_key] = task
-            # The shared request can outlive every waiter after cancellation.
-            task.add_done_callback(self._observe_error)
-        elif metrics is not None:
-            metrics.coalesced_requests += 1
+        async def fetch() -> Snapshot:
+            error = None
+            try:
+                snapshot = await self._get(path, params, operation)
+                self.searches.note_source(kind, key, snapshot.received_tick)
+                if size and snapshot.age() < ttl:
+                    cache[key] = snapshot
+                    if len(cache) > size:
+                        cache.popitem(last=False)
+                return snapshot
+            except BaseException as exc:
+                error = exc
+                raise
+            finally:
+                self._inflight.pop(request_key, None)
+                if operation:
+                    operation.finish(error)
+
+        task = asyncio.create_task(fetch())
+        self._inflight[request_key] = InFlight(task, operation.id if operation else None)
+        # The shared request can outlive every waiter after cancellation.
+        task.add_done_callback(self._observe_error)
         return await asyncio.shield(task)
 
     @staticmethod
@@ -237,58 +273,112 @@ class FonbetClient:
                     return
                 await asyncio.sleep(delay)
 
-    async def _get(self, path: str, params: dict[str, Any]) -> Snapshot:
+    async def _get(
+        self, path: str, params: dict[str, Any], operation: NetworkOperation | None,
+    ) -> Snapshot:
         loop = asyncio.get_running_loop()
         metrics = request_metrics.get()
         for attempt in range(self.policy.retries + 1):
             backoff = min(self.policy.max_retry_delay, 0.25 * 2 ** min(attempt, 10))
             queued_at = loop.time()
-            async with self._slots:
+            trace = AttemptTrace(attempt + 1) if operation else None
+            acquired = False
+            retry_reason = None
+            slept = 0.0
+            try:
+                async with self._slots:
+                    acquired = True
+                    if trace:
+                        rate_started = loop.time()
+                        trace.slot_wait = rate_started - queued_at
+                    try:
+                        await self._wait_for_request_turn()
+                    finally:
+                        if metrics is not None:
+                            metrics.queue_seconds += loop.time() - queued_at
+                        if trace:
+                            trace.rate_wait = loop.time() - rate_started
+                    try:
+                        response = await self._request(path, params, attempt, metrics, trace)
+                    except httpx.TransportError as error:
+                        if attempt == self.policy.retries:
+                            raise
+                        if trace:
+                            retry_reason = trace.retry_code(error)
+                    else:
+                        status = response.status_code
+                        if status not in (429, 500, 502, 503, 504):
+                            response.raise_for_status()
+                            received_at, received_tick = datetime.now(timezone.utc), loop.time()
+                            try:
+                                payload = response.json()
+                                if not isinstance(payload, dict):
+                                    raise ValueError("Fonbet returned a non-object JSON payload")
+                                age = response.headers.get("Age", "")
+                                upstream_age = float(age) if age.isascii() and age.isdecimal() else 0
+                                return Snapshot(payload, received_at, received_tick, upstream_age)
+                            finally:
+                                if operation:
+                                    operation.parse_time += loop.time() - received_tick
+
+                        retry_after = _retry_after(response.headers.get("Retry-After"))
+                        if trace and retry_after is not None:
+                            trace.retry_after_ms = ms(retry_after)
+                        if status == 429 or retry_after is not None:
+                            pause = backoff if retry_after is None else retry_after
+                            self._retry_until = max(self._retry_until, loop.time() + pause)
+                        if attempt == self.policy.retries or (retry_after or 0) > self.policy.max_retry_delay:
+                            response.raise_for_status()
+                        backoff = max(backoff, retry_after or 0)
+                        if trace:
+                            retry_reason = http_error_code(status)
+                backoff_started = loop.time() if trace else None
                 try:
-                    await self._wait_for_request_turn()
+                    await asyncio.sleep(backoff)
                 finally:
-                    if metrics is not None:
-                        metrics.queue_seconds += loop.time() - queued_at
-                try:
-                    response = await self._request(path, params, attempt, metrics)
-                except httpx.TransportError:
-                    if attempt == self.policy.retries:
-                        raise
-                else:
-                    if response.status_code not in (429, 500, 502, 503, 504):
-                        response.raise_for_status()
-                        received_at, received_tick = datetime.now(timezone.utc), loop.time()
-                        payload = response.json()
-                        if not isinstance(payload, dict):
-                            raise ValueError("Fonbet returned a non-object JSON payload")
-                        age = response.headers.get("Age", "")
-                        upstream_age = float(age) if age.isascii() and age.isdecimal() else 0
-                        return Snapshot(payload, received_at, received_tick, upstream_age)
-
-                    retry_after = _retry_after(response.headers.get("Retry-After"))
-                    if response.status_code == 429 or retry_after is not None:
-                        pause = backoff if retry_after is None else retry_after
-                        self._retry_until = max(self._retry_until, loop.time() + pause)
-                    if attempt == self.policy.retries or (retry_after or 0) > self.policy.max_retry_delay:
-                        response.raise_for_status()
-                    backoff = max(backoff, retry_after or 0)
-            await asyncio.sleep(backoff)
+                    if backoff_started is not None:
+                        slept = loop.time() - backoff_started
+            except httpx.HTTPStatusError as error:
+                if trace:
+                    trace.error = error
+                raise
+            finally:
+                if trace and operation:
+                    if not acquired:
+                        trace.slot_wait = loop.time() - queued_at
+                    operation.record_attempt(trace, retry_reason, backoff, slept)
         raise AssertionError("Retry loop exhausted")
-
 
     async def _request(
         self, path: str, params: dict[str, Any], attempt: int, metrics: RequestMetrics | None,
+        trace: AttemptTrace | None,
     ) -> httpx.Response:
         loop = asyncio.get_running_loop()
+        if trace:
+            trace.started_at = datetime.now(timezone.utc).isoformat()
         started = loop.time()
         if metrics is not None:
             metrics.http_requests += 1
             metrics.retries += int(attempt > 0)
         try:
+            if trace:
+                with traced_request():
+                    return await self._http.get(
+                        f"{self.base_url}{path}", params=params,
+                        extensions={"trace": trace.trace, "fonbet_network_attempt": trace},
+                    )
             return await self._http.get(f"{self.base_url}{path}", params=params)
+        except BaseException as error:
+            if trace:
+                trace.error = error
+            raise
         finally:
+            elapsed = loop.time() - started
             if metrics is not None:
-                metrics.network_seconds += loop.time() - started
+                metrics.network_seconds += elapsed
+            if trace:
+                trace.duration = elapsed
+                trace.ended_at = datetime.now(timezone.utc).isoformat()
 
 
 def _retry_after(value: str | None) -> float | None:

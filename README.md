@@ -186,6 +186,7 @@ probability or return forecast.
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
+| `FONBET_NETWORK_DIAGNOSTICS` | false | Enable JSON network and wait diagnostics |
 | `FONBET_LINE_TTL` | 10 | Cache TTL for the general line, in seconds |
 | `FONBET_EVENT_TTL` | 15 | Cache TTL for event details, in seconds |
 | `FONBET_LINE_CACHE_SIZE` | 8 | Maximum cached line responses |
@@ -208,6 +209,61 @@ identical requests share one upstream operation. All MCP sessions served by the
 same process share the client, caches and rate limits. A longer upstream
 `Retry-After` pauses new upstream requests and returns a visible error to the
 caller. Expired cache entries are never used as a fallback.
+
+### Reading the network diagnostics
+
+Set `FONBET_NETWORK_DIAGNOSTICS=true` on a test deployment to write one compact
+JSON record per completed HTTP attempt and one summary per unique line or event
+fetch. The client attaches the documented HTTPX/httpcore trace extension to the
+existing request. It sends no diagnostic traffic. The CLI writes JSON lines to
+stderr. The records omit URLs, arguments, event IDs, headers, raw exception
+messages and response bodies.
+
+| Record | Timing and attribution |
+| --- | --- |
+| `fonbet_http_attempt` | `operation_id`, `tool_id` of the originating call, `kind`, 1-based attempt, UTC start and end, elapsed milliseconds, status if received, and an allowlisted error type, code and description |
+| `fonbet_http_operation` | Total elapsed time and attempts of the unique fetch, including semaphore wait, rate limiter, actual backoff, HTTPX and JSON decoding |
+| `fonbet_http_join` | Time a second caller awaited an already active fetch, attributed to that caller with the same `operation_id`. Cancellation of one waiter can precede completion of the shared request |
+| `fonbet_tool_complete` | Whole MCP tool wall time, including local work. `completed` means the tool returned a result, which may describe a partial search or error |
+| `fonbet_tool_processing` | Local result processing in `fonbet_search_events`. For candidate scans, use the existing `processing_seconds` in the tool's diagnostics |
+
+`slot_wait_ms` is the application's semaphore wait. `rate_wait_ms` includes the
+global rate lock and spacing or cooldown while the slot is held. `duration_ms`
+on attempts covers the HTTPX call, including any internal pool wait and body
+read. The operation's `http_ms` is the sum of those attempt durations.
+`backoff_ms` is the scheduled delay and `backoff_elapsed_ms` is the measured
+sleep, including scheduler delay. An HTTP error can report a parsed
+`retry_after_ms` even when it exceeds the allowed wait. Parallel attempt totals
+are not comparable to the wall time of a whole multi-match search.
+
+The `phase_ms` map records only phases observed by httpcore. With HTTPX 0.28.1
+and httpcore 1.0.9, `connect_tcp` includes any resolver work as well as connection
+establishment. TLS handshake, response headers, and body read have separate
+trace spans. The trace has no separate DNS or HTTP pool timer. DNS and TLS errors
+are classified only when a typed exception is available from HTTPX or the
+trace. `failed_phase` gives the observed failing stage when available.
+`PoolTimeout` is identifiable without a pool wait duration. A missing connect
+or TLS phase can occur on a reused connection. `trace_observed: false` means
+the transport reported none of the recognized spans. Trace names may vary with
+httpcore versions. [HTTPX trace extension](https://www.python-httpx.org/advanced/extensions/#trace)
+
+Example excerpts with selected fields and illustrative timings:
+
+```jsonl
+{"event":"fonbet_http_attempt","operation_id":"op-success","kind":"line","attempt":1,"duration_ms":392,"http_status":200,"phase_ms":{"connect_tcp":41,"tls_handshake":68,"response_headers":210,"response_body":71},"retry_reason":null}
+{"event":"fonbet_http_attempt","operation_id":"op-retry","kind":"line","attempt":1,"duration_ms":20001,"http_status":null,"exception_type":"ConnectTimeout","failed_phase":"connect_tcp","retry_reason":"connect_timeout","backoff_ms":250}
+{"event":"fonbet_http_attempt","operation_id":"op-retry","kind":"line","attempt":2,"duration_ms":20002,"http_status":null,"exception_type":"ReadTimeout","failed_phase":"response_headers","retry_reason":"read_timeout","backoff_ms":500}
+{"event":"fonbet_http_attempt","operation_id":"op-retry","kind":"line","attempt":3,"duration_ms":740,"http_status":200,"retry_reason":null}
+{"event":"fonbet_http_operation","operation_id":"op-retry","kind":"line","attempts":3,"elapsed_ms":41505,"http_ms":40743,"backoff_elapsed_ms":752,"outcome":"success"}
+```
+
+On a test Render service after review, group records by `operation_id` and
+compare a slow fetch to a successful fetch of the same kind. Check attempt
+counts and failures first, then compare semaphore and rate waits, the connect
+and TLS spans, the response-header wait and body read. A `fonbet_http_join`
+record is a caller waiting for the original operation and should not be counted
+as a network attempt. When the evidence is collected, turn the flag off to
+restore the usual log volume.
 
 Run the full suite with `python -m unittest discover -s tests -v`.
 
