@@ -83,6 +83,8 @@ def _wrap_http_lifespan(app: Starlette) -> Starlette:
 
 class FonbetMCP(FastMCP):
     async def call_tool(self, name: str, arguments: dict[str, Any]):
+        if settings.network_probe_enabled and name == "fonbet_network_probe" and arguments:
+            raise ValueError("fonbet_network_probe does not accept arguments")
         if not settings.network_diagnostics:
             return await super().call_tool(name, arguments)
         with observe_tool():
@@ -311,6 +313,17 @@ async def fonbet_find_candidates(
         get_client(), hours_ahead, min_odds, max_odds, markets, limit, offset, lang,
         search_id, cursor, resume, refresh,
     )
+
+
+if settings.network_probe_enabled:
+    from fonbet_mcp.network_probe import NetworkProbe
+
+    network_probe = NetworkProbe()
+
+    @mcp.tool()
+    async def fonbet_network_probe() -> dict[str, Any]:
+        """Diagnose DNS, TCP and verified TLS for the fixed Fonbet and control hosts."""
+        return await network_probe.run()
 
 
 def main() -> None:
