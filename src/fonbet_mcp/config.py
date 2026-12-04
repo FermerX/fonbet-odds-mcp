@@ -16,6 +16,8 @@ class Settings:
     scope_market: str
     timeout: float
     request_policy: RequestPolicy = RequestPolicy()
+    network_diagnostics: bool = False
+    network_probe_enabled: bool = False
 
 
 def load_settings() -> Settings:
@@ -26,6 +28,8 @@ def load_settings() -> Settings:
         event_view_path=os.getenv("FONBET_EVENT_VIEW_PATH", "/events/event"),
         scope_market=os.getenv("FONBET_SCOPE_MARKET", "1600"),
         timeout=float(os.getenv("FONBET_TIMEOUT", "20")),
+        network_diagnostics=os.getenv("FONBET_NETWORK_DIAGNOSTICS", "false").strip().lower() == "true",
+        network_probe_enabled=os.getenv("FONBET_NETWORK_PROBE_ENABLED", "false").strip().lower() == "true",
         request_policy=RequestPolicy(
             line_ttl=float(os.getenv("FONBET_LINE_TTL", "10")),
             event_ttl=float(os.getenv("FONBET_EVENT_TTL", "15")),

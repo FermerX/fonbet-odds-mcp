@@ -186,6 +186,8 @@ probability or return forecast.
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
+| `FONBET_NETWORK_DIAGNOSTICS` | false | Enable JSON network and wait diagnostics |
+| `FONBET_NETWORK_PROBE_ENABLED` | false | Register the on-demand, fixed-target DNS/TCP/TLS probe |
 | `FONBET_LINE_TTL` | 10 | Cache TTL for the general line, in seconds |
 | `FONBET_EVENT_TTL` | 15 | Cache TTL for event details, in seconds |
 | `FONBET_LINE_CACHE_SIZE` | 8 | Maximum cached line responses |
@@ -208,6 +210,136 @@ identical requests share one upstream operation. All MCP sessions served by the
 same process share the client, caches and rate limits. A longer upstream
 `Retry-After` pauses new upstream requests and returns a visible error to the
 caller. Expired cache entries are never used as a fallback.
+
+### Reading the network diagnostics
+
+Set `FONBET_NETWORK_DIAGNOSTICS=true` on a test deployment to write one compact
+JSON record per completed HTTP attempt and one summary per unique line or event
+fetch. The client attaches the documented HTTPX/httpcore trace extension to the
+existing request. It sends no diagnostic traffic. The CLI writes JSON lines to
+stderr. The records omit URLs, arguments, event IDs, headers, raw exception
+messages and response bodies.
+
+| Record | Timing and attribution |
+| --- | --- |
+| `fonbet_http_attempt` | `operation_id`, `tool_id` of the originating call, `kind`, 1-based attempt, UTC start and end, elapsed milliseconds, status if received, and an allowlisted error type, code and description |
+| `fonbet_http_operation` | Total elapsed time and attempts of the unique fetch, including semaphore wait, rate limiter, actual backoff, HTTPX and JSON decoding |
+| `fonbet_http_join` | Time a second caller awaited an already active fetch, attributed to that caller with the same `operation_id`. Cancellation of one waiter can precede completion of the shared request |
+| `fonbet_tool_complete` | Whole MCP tool wall time, including local work. `completed` means the tool returned a result, which may describe a partial search or error |
+| `fonbet_tool_processing` | Local result processing in `fonbet_search_events`. For candidate scans, use the existing `processing_seconds` in the tool's diagnostics |
+
+`slot_wait_ms` is the application's semaphore wait. `rate_wait_ms` includes the
+global rate lock and spacing or cooldown while the slot is held. `duration_ms`
+on attempts covers the HTTPX call, including any internal pool wait and body
+read. The operation's `http_ms` is the sum of those attempt durations.
+`backoff_ms` is the scheduled delay and `backoff_elapsed_ms` is the measured
+sleep, including scheduler delay. An HTTP error can report a parsed
+`retry_after_ms` even when it exceeds the allowed wait. Parallel attempt totals
+are not comparable to the wall time of a whole multi-match search.
+
+The `phase_ms` map records only phases observed by httpcore. With HTTPX 0.28.1
+and httpcore 1.0.9, `connect_tcp` includes any resolver work as well as connection
+establishment. TLS handshake, response headers, and body read have separate
+trace spans. The trace has no separate DNS or HTTP pool timer. DNS and TLS errors
+are classified only when a typed exception is available from HTTPX or the
+trace. `failed_phase` gives the observed failing stage when available.
+`PoolTimeout` is identifiable without a pool wait duration. A missing connect
+or TLS phase can occur on a reused connection. `trace_observed: false` means
+the transport reported none of the recognized spans. Trace names may vary with
+httpcore versions. [HTTPX trace extension](https://www.python-httpx.org/advanced/extensions/#trace)
+
+Example excerpts with selected fields and illustrative timings:
+
+```jsonl
+{"event":"fonbet_http_attempt","operation_id":"op-success","kind":"line","attempt":1,"duration_ms":392,"http_status":200,"phase_ms":{"connect_tcp":41,"tls_handshake":68,"response_headers":210,"response_body":71},"retry_reason":null}
+{"event":"fonbet_http_attempt","operation_id":"op-retry","kind":"line","attempt":1,"duration_ms":20001,"http_status":null,"exception_type":"ConnectTimeout","failed_phase":"connect_tcp","retry_reason":"connect_timeout","backoff_ms":250}
+{"event":"fonbet_http_attempt","operation_id":"op-retry","kind":"line","attempt":2,"duration_ms":20002,"http_status":null,"exception_type":"ReadTimeout","failed_phase":"response_headers","retry_reason":"read_timeout","backoff_ms":500}
+{"event":"fonbet_http_attempt","operation_id":"op-retry","kind":"line","attempt":3,"duration_ms":740,"http_status":200,"retry_reason":null}
+{"event":"fonbet_http_operation","operation_id":"op-retry","kind":"line","attempts":3,"elapsed_ms":41505,"http_ms":40743,"backoff_elapsed_ms":752,"outcome":"success"}
+```
+
+On a test Render service after review, group records by `operation_id` and
+compare a slow fetch to a successful fetch of the same kind. Check attempt
+counts and failures first, then compare semaphore and rate waits, the connect
+and TLS spans, the response-header wait and body read. A `fonbet_http_join`
+record is a caller waiting for the original operation and should not be counted
+as a network attempt. When the evidence is collected, turn the flag off to
+restore the usual log volume.
+
+### On-demand DNS, TCP and TLS probe
+
+`fonbet_network_probe` takes no arguments and is registered only with
+`FONBET_NETWORK_PROBE_ENABLED=true`. The two fixed targets are
+`line-lb51.bk6bba-resources.com:443` and `www.cloudflare.com:443`. Cloudflare
+serves as an independent public HTTPS reference with geographically distributed
+edge servers. Its reachability provides a comparison for outbound DNS and TCP/TLS
+from the same process to a separate destination that can use a different network
+route. The probe sends no HTTP request or application data.
+
+The probe uses the system resolver with an explicit timeout. It reports distinct
+IPv4 and IPv6 addresses with their original resolver positions, whether each
+address is eligible, and whether each family was present. A missing family in a
+successful DNS answer does not establish that Render lacks that network family.
+At most 32 resolver entries are reported per target. An absent family is marked
+`unknown` when the result was truncated or resolution failed. The probe
+connects to at most the first two public addresses per family for Fonbet and to one
+public control address, preferring IPv4 for the latter. It rejects private,
+loopback, link-local, multicast, scoped and other special-purpose addresses.
+
+The TCP checks use the validated numeric addresses on port 443. TLS starts only
+on a connected socket, with the original hostname as SNI and the standard CA
+and hostname checks. Each DNS, TCP and TLS stage has a 3-second timeout, with
+a 12-second deadline for the call and bounded socket cleanup. Connections
+are closed after the handshake. One probe can run at a time and accepted calls
+are spaced by at least 60 seconds per process. If the OS resolver is still
+running after an asyncio timeout, subsequent attempts return `resolver_busy`
+until it settles. Python cannot interrupt the native resolver call. Timings
+use the process monotonic clock and include scheduling in the observed stage.
+No probe routing or socket is reused for the Fonbet line.
+
+Response fields include `status`, `duration_ms`, `deadline_ms` and `targets`,
+each with a role, host, port, ordered DNS results and per-address measurements.
+`complete` means the diagnostic finished and can contain failed stages.
+`deadline` preserves the partial results. Rejected calls return `busy`,
+`resolver_busy` or `rate_limited`. A successful phase reports `status: "ok"`
+and its duration. Failed phases carry a fixed `error_type` and `error_code`,
+plus numeric `errno` when available. `not_run` indicates that a prerequisite
+failed. Example excerpts using synthetic timings and addresses:
+
+```jsonl
+{"status":"complete","targets":[{"role":"fonbet","dns":{"status":"ok","duration_ms":6,"addresses":[{"order":1,"family":"IPv4","ip":"93.184.215.14","eligible":true}]},"connections":[{"ip":"93.184.215.14","tcp":{"status":"ok","duration_ms":42},"tls":{"status":"ok","duration_ms":70}}]}]}
+{"status":"complete","targets":[{"role":"fonbet","dns":{"status":"timeout","duration_ms":3001,"error_type":"TimeoutError","error_code":"timeout","errno":null,"addresses":[]},"connections":[]}]}
+{"status":"complete","targets":[{"role":"fonbet","dns":{"status":"ok","duration_ms":8},"connections":[{"ip":"93.184.215.14","tcp":{"status":"error","duration_ms":15,"error_type":"ConnectionRefusedError","error_code":"connection_refused","errno":111},"tls":{"status":"not_run"}}]}]}
+```
+
+The previous Render measurements showed six timeouts in `connect_tcp` before
+TLS, with negligible application queuing. This phase combines resolution and
+TCP, so the existing trace cannot establish which one timed out. If DNS
+succeeds and only Fonbet addresses fail TCP while the control succeeds, the
+failure is narrower than a general outbound failure. A single region and one
+control route cannot establish where traffic is dropped, whether a regional
+restriction applies or who imposed it. Comparing address families only works
+when the resolver returns a public address for each family.
+
+After review, use the diagnostic branch on **fonbet-mcp-test** only. Set
+`FONBET_NETWORK_PROBE_ENABLED=true` to expose the new tool and keep
+`FONBET_NETWORK_DIAGNOSTICS=true` to compare it to existing attempt logs.
+Refresh the tool list in the test connection, confirm 12 tools and call
+`fonbet_network_probe` with `{}`. Compare the two target results and the
+per-family TCP results. If a repeat is needed, observe the 60-second cooldown.
+Use the normal line tool separately to correlate the stage with the original
+latency. Disable the probe flag after collecting evidence.
+
+The probe uses the Python standard library. The earlier HTTPX trace was checked
+with HTTPX **0.28.1** and **0.29.0**, both using httpcore **1.0.9**. The same
+loopback tests observed TCP, TLS and both response spans under both versions.
+This validates the hooks used here, while real Render timings can depend on the
+runtime and network. The current install uses `pip install -e .` and version
+ranges, so future clean builds can resolve different direct and transitive
+dependencies. For a reproducible diagnostic deployment after approval, lock the
+tested Python and build tools plus the full dependency graph, including both
+HTTPX and httpcore, and verify that lock in CI. Keep trace compatibility tests
+on the two versions while both are supported.
 
 Run the full suite with `python -m unittest discover -s tests -v`.
 
